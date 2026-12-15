@@ -1,7 +1,10 @@
 //! Forwarders call a workspace function with their parameters or receiver.
 //! Accessors hand out or store fields of their type. Their signatures say
 //! which field types can cross the boundary and whether the values are lent
-//! or copied. Methods written for a trait or interface are skipped.
+//! or copied. A forwarder written for a trait or interface is skipped, since
+//! the call may land on another implementor. So is an accessor written for one
+//! that only copies a field; one that lends a field is kept, since that field
+//! is its own type's however the method is reached.
 //!
 //! Chains of forwarders are kept acyclic.
 
@@ -17,7 +20,6 @@ pub(super) fn find(program: &Program, code: &Code<'_>) -> HashMap<ItemId, Wrappe
     let bodies: Vec<(ItemId, Body<'_>)> = (0..program.items.len())
         .map(ItemId::new)
         .filter(|&item| program.items[item.index()].kind == ItemKind::Function)
-        .filter(|&item| !program.items[item.index()].trait_impl)
         .map(|item| {
             let language = language(program, item);
             (item, lang::body(language, code.index.def(item)))
@@ -25,6 +27,9 @@ pub(super) fn find(program: &Program, code: &Code<'_>) -> HashMap<ItemId, Wrappe
         .collect();
     let mut wrappers = HashMap::new();
     for (item, body) in &bodies {
+        if program.items[item.index()].trait_impl {
+            continue;
+        }
         if let Some(wrapper) = forwarder(program, code, *item, body, &wrappers) {
             wrappers.insert(*item, wrapper);
         }
@@ -33,9 +38,17 @@ pub(super) fn find(program: &Program, code: &Code<'_>) -> HashMap<ItemId, Wrappe
         if wrappers.contains_key(item) || body.computes {
             continue;
         }
-        if let Some(wrapper) = accessor(program, code, *item, body) {
-            wrappers.insert(*item, wrapper);
+        let Some(wrapper) = accessor(program, code, *item, body) else {
+            continue;
+        };
+        // A call through a trait may land on another implementor, so only a
+        // field this impl lends is known to cross the boundary from its type.
+        if program.items[item.index()].trait_impl
+            && matches!(&wrapper, Wrapper::Accessor { lent, .. } if lent.is_empty())
+        {
+            continue;
         }
+        wrappers.insert(*item, wrapper);
     }
     wrappers
 }
