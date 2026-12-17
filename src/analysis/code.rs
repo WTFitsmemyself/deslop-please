@@ -231,8 +231,14 @@ impl<'w> Code<'w> {
     /// Whether code that does `access` with what hands out `fields` only
     /// reads every one of them.
     pub fn fields_copy(&self, program: &Program, fields: &[ItemId], access: Access) -> bool {
+        // The type tables name a library's types: a type the workspace
+        // declares keeps what its own definition keeps, whatever its name.
         let ty = |field: &ItemId| self.index.def(*field).ty.as_ref();
-        let shape = |field: &ItemId| ty(field).and_then(lang::shape);
+        let shape = |field: &ItemId| {
+            ty(field)
+                .filter(|ty| self.index.item(ty.symbol.as_deref()).is_none())
+                .and_then(lang::shape)
+        };
         let types = |field: &ItemId| {
             let owner = program.items[field.index()].owner;
             lang::types(program.tree.node(owner).language)

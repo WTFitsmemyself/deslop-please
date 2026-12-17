@@ -1068,4 +1068,89 @@ class Boxed extends Box<Fault> {}
         );
         assert_eq!(references(&program, boxed, fault), 1, "`<Fault>`");
     }
+
+    #[test]
+    fn a_method_called_on_an_immutable_value_only_reads_it() {
+        let temp = TempWorkspace::new("java-immutable-values");
+        let root = temp.path();
+        write(
+            root,
+            "pom.xml",
+            "<project><artifactId>shop</artifactId></project>\n",
+        );
+        write(
+            root,
+            "src/main/java/p/Run.java",
+            r#"
+package p;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.util.Date;
+
+public class Run {
+    private int hits;
+    public final Instant from = Instant.EPOCH;
+    public final Duration timeout = Duration.ZERO;
+    public final ZonedDateTime at = ZonedDateTime.now();
+    public final Path route = new Path();
+    public Duration limit = Duration.ZERO;
+    public final Date seen = new Date();
+
+    public void hit() { hits++; }
+    public Instant getFrom() { return from; }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/java/q/Report.java",
+            r#"
+package q;
+
+import java.time.Duration;
+import p.Run;
+
+public class Report {
+    long since(Run run) { return run.getFrom().toEpochMilli() + run.from.toEpochMilli(); }
+    Duration longer(Run run) { return run.timeout.plus(Duration.ofSeconds(1)); }
+    int year(Run run) { return run.at.getYear(); }
+    void walk(Run run) { run.route.extend("a"); }
+    void reset(Run run) { run.limit = Duration.ZERO; }
+    void touch(Run run) { run.seen.setTime(0L); }
+}
+"#,
+        );
+        // The workspace's own `Path` is not `java.nio.file.Path`: its
+        // methods can change it.
+        write(
+            root,
+            "src/main/java/p/Path.java",
+            r#"
+package p;
+
+import java.util.ArrayList;
+import java.util.List;
+
+public class Path {
+    private final List<String> steps = new ArrayList<>();
+    public void extend(String step) { steps.add(step); }
+}
+"#,
+        );
+        let program = build(root);
+        let mut leaks: Vec<String> = crate::lint::check(&program, None)
+            .into_iter()
+            .filter(|d| d.lint == crate::lint::Lint::FieldLeak)
+            .map(|d| d.key)
+            .collect();
+        leaks.sort_unstable();
+        // Writing a field and calling a method on a mutable `Date` or on the
+        // workspace's own `Path` stay leaks.
+        assert_eq!(
+            leaks,
+            ["shop.p.Run::limit", "shop.p.Run::route", "shop.p.Run::seen"]
+        );
+    }
 }
