@@ -21,6 +21,10 @@ use super::types::written;
 /// A local's name, and the workspace type it holds.
 pub(super) type Env = HashMap<String, usize>;
 
+/// A local's name, and the last name of the type outside the workspace it
+/// is declared with.
+pub(super) type Outside = HashMap<String, String>;
+
 /// What a value a member is reached through is, as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Recv {
@@ -58,12 +62,36 @@ pub(super) enum Found {
 }
 
 /// A Kotlin extension registered in its declaring module.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct Extension {
     pub entry: usize,
-    pub receiver: usize,
+    /// The workspace type it extends; none when that type is outside the
+    /// workspace.
+    pub receiver: Option<usize>,
+    /// The last name of the type it extends, a `Companion` passed over.
+    pub extended: String,
     pub exported: bool,
 }
+
+/// The receiver of a call to a Kotlin extension, as far as the workspace
+/// knows it.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Extended<'a> {
+    /// A value of a workspace type, or the type itself.
+    Type(usize),
+    /// A value of a type outside the workspace, by the last name it is
+    /// declared with.
+    Value(&'a str),
+    /// A class or object outside the workspace named as the receiver, as
+    /// `Thread` is in `Thread.sleep(10)`: only an extension of it, or of its
+    /// companion, is called on it.
+    Class(&'a str),
+    /// A value of a type not known.
+    Unknown,
+}
+
+/// Every Kotlin value is an `Any`, so an extension of `Any` fits any value.
+const KOTLIN_ANY: &str = "Any";
 
 /// How the code of one def is read: its language, what it calls its
 /// receiver, and what its file imports.
@@ -378,7 +406,7 @@ impl Binder {
         env
     }
 
-    /// Record Kotlin extensions (with their receiver workspace type) and
+    /// Record Kotlin extensions (with the workspace type they extend, if any) and
     /// Java/Kotlin type supertypes across all files first, then infer untyped
     /// field types once every type's hierarchy and extensions are known.
     pub(super) fn bind_jvm(&mut self, files: &[Lowered]) {
@@ -397,10 +425,9 @@ impl Binder {
                         .first()
                         .filter(|param| param.name == "this" && !param.receiver)
                     && let Some(ty) = param.ty.as_ref().and_then(|ty| written(file.language, ty))
-                    && let Some(receiver) =
-                        self.resolve_written_direct(place, &ty, self.self_type(entry))
                 {
-                    self.extensions.insert(entry, receiver);
+                    let receiver = self.extended_type(place, &ty, self.self_type(entry));
+                    let extended = outside_name(&ty);
                     let owner = self.entries[entry].owner;
                     self.module_extensions
                         .entry(owner)
@@ -410,15 +437,25 @@ impl Binder {
                         .push(Extension {
                             entry,
                             receiver,
+                            extended: extended.unwrap_or_default().to_owned(),
                             exported: decl.def.exported,
                         });
                 }
                 if decl.def.kind == DefKind::Type {
+                    let mut outside = Vec::new();
                     let supertypes: Vec<usize> = decl
                         .supertypes
                         .iter()
                         .filter_map(|bound| written(file.language, bound))
-                        .filter_map(|bound| self.resolve_written(place, &bound, None))
+                        .filter_map(|bound| {
+                            let resolved = self.resolve_written(place, &bound, None);
+                            if resolved.is_none()
+                                && let Some(last) = bound.path.last()
+                            {
+                                outside.push(last.clone());
+                            }
+                            resolved
+                        })
                         .filter(|&supertype| {
                             supertype != entry && self.entries[supertype].kind == DefKind::Type
                         })
@@ -426,8 +463,22 @@ impl Binder {
                     if !supertypes.is_empty() {
                         self.supertypes.insert(entry, supertypes);
                     }
+                    if file.language == Language::Kotlin && !outside.is_empty() {
+                        self.outside_supertypes.insert(entry, outside);
+                    }
                 }
             }
+        }
+        // A Kotlin call on a value of a type not known may call a member of
+        // any workspace type.
+        if !self.module_extensions.is_empty() {
+            self.member_names = self
+                .type_methods
+                .values()
+                .chain(self.type_fields.values())
+                .flat_map(HashMap::keys)
+                .cloned()
+                .collect();
         }
         // Pass 2: infer untyped field types once all supertypes and extensions exist.
         for _ in 0..4 {
@@ -666,56 +717,153 @@ impl Binder {
         }
     }
 
-    /// A Kotlin extension named `name` in scope at `place` whose receiver
-    /// type is `recv_ty` or one of its supertypes.
-    pub(super) fn extension_for(&self, place: Place, recv_ty: usize, name: &str) -> Option<usize> {
-        let match_list = |candidates: &[Extension], require_exported: bool| {
-            self.inherited(recv_ty, |ty| {
-                candidates
-                    .iter()
-                    .find(|ext| ext.receiver == ty && (!require_exported || ext.exported))
-                    .map(|ext| ext.entry)
+    /// The workspace type a Kotlin extension extends, written as `ty`. A
+    /// companion's members are its class's, so an extension of `Foo.Companion`
+    /// extends `Foo`.
+    fn extended_type(
+        &self,
+        place: Place,
+        ty: &super::types::Written,
+        self_type: Option<usize>,
+    ) -> Option<usize> {
+        self.resolve_written_direct(place, ty, self_type)
+            .or_else(|| {
+                let (_, class) = ty.path.split_last()?;
+                let class = super::types::Written {
+                    path: class.to_vec(),
+                    args: Vec::new(),
+                };
+                self.resolve_written_direct(place, &class, self_type)
+            })
+    }
+
+    /// The Kotlin extension named `name` in scope at `place` that a call on
+    /// `receiver` calls. A wrong edge costs more than a missing one, so a
+    /// call binds only when the extensions that fit what is known of its
+    /// receiver all extend one type. One of the receiver's workspace type, or
+    /// of the nearest of its supertypes, comes first. Then one of a type
+    /// outside the workspace fits only when that type is `Any`, or is the one
+    /// a value is declared with, or is a supertype outside the workspace of
+    /// the receiver's workspace type. A receiver of a type not known could be
+    /// a value of any type, so every extension of the name in scope is a
+    /// candidate, and so is a member of that name of any workspace type,
+    /// since a member wins over an extension.
+    pub(super) fn extension_for(
+        &self,
+        place: Place,
+        receiver: Extended<'_>,
+        name: &str,
+    ) -> Option<usize> {
+        let levels = self.extension_levels(place, name);
+        let outside = |fits: &dyn Fn(&str) -> bool| {
+            levels.iter().find_map(|level| {
+                one_receiver(
+                    visible(level).filter(|ext| ext.receiver.is_none() && fits(&ext.extended)),
+                )
             })
         };
+        match receiver {
+            Extended::Type(recv_ty) => levels
+                .iter()
+                .find_map(|level| {
+                    self.inherited(recv_ty, |ty| {
+                        visible(level)
+                            .find(|ext| ext.receiver == Some(ty))
+                            .map(|ext| ext.entry)
+                    })
+                })
+                .or_else(|| {
+                    outside(&|extended| {
+                        extended == KOTLIN_ANY || self.extends_outside(recv_ty, extended)
+                    })
+                }),
+            Extended::Value(declared) => {
+                outside(&|extended| extended == KOTLIN_ANY || extended == declared)
+            }
+            Extended::Class(class) => outside(&|extended| extended == class),
+            Extended::Unknown => {
+                if self.member_names.contains(name) {
+                    return None;
+                }
+                one_receiver(levels.iter().flat_map(visible))
+            }
+        }
+    }
+
+    /// Whether workspace type `ty`, or one of its workspace supertypes,
+    /// extends or implements a type outside the workspace named `name`.
+    fn extends_outside(&self, ty: usize, name: &str) -> bool {
+        self.inherited(ty, |ty| {
+            self.outside_supertypes
+                .get(&ty)?
+                .iter()
+                .any(|outside| outside == name)
+                .then_some(ty)
+        })
+        .is_some()
+    }
+
+    /// The extensions named `name` in scope at `place`, in the order Kotlin
+    /// looks for them: those of the module of what its file imports alone,
+    /// then its module's own, then those of the module of a member a star
+    /// import brings in, then those of each star import. Each comes with
+    /// whether only the exported ones of it are visible.
+    fn extension_levels(&self, place: Place, name: &str) -> Vec<(&[Extension], bool)> {
         let module = place.module;
-        if let Some(candidates) = self
-            .module_extensions
-            .get(&module)
-            .and_then(|names| names.get(name))
-            && let Some(found) = match_list(candidates, false)
-        {
-            return Some(found);
-        }
-        if let Some(imported) = self.imported(place, name) {
-            if let Some(&target) = self.extensions.get(&imported)
-                && self
-                    .inherited(recv_ty, |ty| (ty == target).then_some(ty))
-                    .is_some()
-            {
-                return Some(imported);
-            }
-            let owner = self.entries[imported].owner;
-            let declared = &self.entries[imported].name;
-            if let Some(candidates) = self
-                .module_extensions
+        let declared_in = |owner: NodeId, name: &str| {
+            self.module_extensions
                 .get(&owner)
-                .and_then(|names| names.get(declared))
-                && let Some(found) = match_list(candidates, owner != module)
-            {
-                return Some(found);
-            }
-        }
-        for glob in self.globs(place) {
-            if let Some(candidates) = self
-                .module_extensions
-                .get(&glob)
                 .and_then(|names| names.get(name))
-                && let Some(found) = match_list(candidates, glob != module)
-            {
-                return Some(found);
+                .map(|candidates| (candidates.as_slice(), owner != module))
+        };
+        let of_import = |imported: usize| {
+            declared_in(self.entries[imported].owner, &self.entries[imported].name)
+        };
+        let alone = self.imported_alone(place, name);
+        let starred = self
+            .imported(place, name)
+            .filter(|&imported| Some(imported) != alone);
+        let globs = self.globs(place).filter_map(|glob| declared_in(glob, name));
+        alone
+            .and_then(of_import)
+            .into_iter()
+            .chain(declared_in(module, name))
+            .chain(starred.and_then(of_import))
+            .chain(globs)
+            .collect()
+    }
+
+    /// The types of `decl`'s parameters and locals declared with a type
+    /// outside the workspace, by its last name: all a Kotlin extension of a
+    /// type outside the workspace is told apart by. A local declared later
+    /// with a type of the workspace, or with none, is no longer one of them.
+    pub(super) fn outside_locals(&self, file: usize, decl: &Decl, entry: usize) -> Outside {
+        let place = self.place(file, decl.scope);
+        let self_type = self.self_type(entry);
+        let mut outside = Outside::new();
+        let params = decl
+            .def
+            .params
+            .iter()
+            .filter(|param| !param.receiver)
+            .map(|param| (&param.name, param.ty.as_ref()));
+        let bindings = decl
+            .bindings
+            .iter()
+            .map(|binding| (&binding.name, binding.declared.as_ref()));
+        for (name, ty) in params.chain(bindings) {
+            match ty.and_then(|ty| self.written(file, ty)) {
+                Some(ty) if self.resolve_written(place, &ty, self_type).is_none() => {
+                    if let Some(last) = outside_name(&ty) {
+                        outside.insert(name.clone(), last.to_owned());
+                    }
+                }
+                _ => {
+                    outside.remove(name);
+                }
             }
         }
-        None
+        outside
     }
 
     pub(super) fn member_of_type(
@@ -780,7 +928,7 @@ impl Binder {
                         .inherited(ty, |ty| self.type_methods.get(&ty)?.get(method).copied())
                         .or_else(|| {
                             (language == Language::Kotlin)
-                                .then(|| self.extension_for(place, ty, method))
+                                .then(|| self.extension_for(place, Extended::Type(ty), method))
                                 .flatten()
                         }),
                     Found::Module(target) => self.module_member(target, method),
@@ -811,7 +959,7 @@ impl Binder {
                             return self.returned(member);
                         }
                         if language == Language::Kotlin
-                            && let Some(ext) = self.extension_for(place, ty, method)
+                            && let Some(ext) = self.extension_for(place, Extended::Type(ty), method)
                         {
                             return self.returned(ext);
                         }
@@ -926,7 +1074,7 @@ impl Binder {
                         })
                         .or_else(|| {
                             (language == Language::Kotlin)
-                                .then(|| self.extension_for(place, ty, field))
+                                .then(|| self.extension_for(place, Extended::Type(ty), field))
                                 .flatten()
                                 .and_then(|ext| self.return_types.get(&ext).copied())
                         })?;
@@ -1093,3 +1241,34 @@ const TRANSPARENT_METHODS: &[&str] = &[
     "values_mut",
     "write",
 ];
+
+/// The last name of a type outside the workspace, a `Companion` passed over:
+/// a companion's members are its class's.
+fn outside_name(ty: &super::types::Written) -> Option<&str> {
+    let mut names = ty.path.iter().rev();
+    match names.next() {
+        Some(last) if last == "Companion" => names.next(),
+        last => last,
+    }
+    .map(String::as_str)
+}
+
+/// The extensions of one scope level a module sees: all of its own, only
+/// the exported ones of another module.
+fn visible<'e>(
+    &(candidates, exported_only): &(&'e [Extension], bool),
+) -> impl Iterator<Item = &'e Extension> {
+    candidates
+        .iter()
+        .filter(move |ext| !exported_only || ext.exported)
+}
+
+/// The first of `candidates` when they all extend one type. Overloads of an
+/// extension of one type differ only in what they take, which binding does
+/// not tell apart; extensions of different types are a guess.
+fn one_receiver<'e>(mut candidates: impl Iterator<Item = &'e Extension>) -> Option<usize> {
+    let first = candidates.next()?;
+    candidates
+        .all(|ext| ext.receiver == first.receiver && ext.extended == first.extended)
+        .then_some(first.entry)
+}

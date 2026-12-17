@@ -15,13 +15,15 @@ use crate::tree::NodeId;
 use crate::treesitter::lowered::{ASK, Import, ImportKind, InlineModule, Lowered, Scope, asks};
 
 use super::Binder;
-use super::env::{Env, Found, Reader, Recv};
+use super::env::{Env, Extended, Found, Outside, Reader, Recv};
 use super::scope::Place;
 
 /// Where the code being bound is written.
 struct Site<'a> {
     place: Place,
     env: &'a Env,
+    /// The Kotlin locals declared with a type outside the workspace.
+    outside: &'a Outside,
     scope: Scope,
     reader: Reader<'a>,
     /// Inside a Swift instance method, computed property, `init`, or `deinit`.
@@ -145,7 +147,19 @@ impl Binder {
                 ),
             })
             .collect();
-        for ((decl, env), receiver) in decls.iter_mut().zip(&envs).zip(&receivers) {
+        let outsides: Vec<Outside> = decls
+            .iter()
+            .enumerate()
+            .map(|(at, decl)| match (language, decl.def.kind) {
+                (Language::Kotlin, kind) if kind != DefKind::Impl => {
+                    self.outside_locals(index, decl, self.files[index].decls[at])
+                }
+                _ => Outside::new(),
+            })
+            .collect();
+        for (((decl, env), outside), receiver) in
+            decls.iter_mut().zip(&envs).zip(&outsides).zip(&receivers)
+        {
             let swift_implicit_self = language == Language::Swift
                 && (receiver.as_deref() == Some("self")
                     || (decl.def.kind == DefKind::Function
@@ -157,6 +171,7 @@ impl Binder {
             let site = Site {
                 place: self.place(index, decl.scope),
                 env,
+                outside,
                 scope: decl.scope,
                 reader: reader(language, receiver.as_deref(), imports),
                 swift_implicit_self,
@@ -188,10 +203,12 @@ impl Binder {
             }
         }
         let empty = Env::new();
+        let no_outside = Outside::new();
         for (scope, body) in bodies.iter_mut() {
             let site = Site {
                 place: self.place(index, *scope),
                 env: &empty,
+                outside: &no_outside,
                 scope: *scope,
                 reader: reader(language, None, imports),
                 swift_implicit_self: false,
@@ -378,21 +395,42 @@ impl Binder {
             return None;
         };
         let &this_ty = site.env.get("this")?;
-        self.extension_for(site.place, this_ty, name)
+        self.extension_for(site.place, Extended::Type(this_ty), name)
     }
 
-    /// The Kotlin extension in scope at `site` whose receiver type matches
-    /// `receiver` (or one of its supertypes).
+    /// The Kotlin extension in scope at `site` that a call on `receiver`
+    /// calls. A name that is no local and nothing of the workspace, written
+    /// with a capital, is a class or an object outside it.
     fn extension(&self, site: &Site<'_>, receiver: Option<&Recv>, name: &str) -> Option<usize> {
         if site.reader.language != Language::Kotlin {
             return None;
         }
-        let Found::Type(recv_ty) =
-            self.eval_receiver(site.place, site.env, site.reader.language, receiver?)?
-        else {
-            return None;
-        };
-        self.extension_for(site.place, recv_ty, name)
+        let receiver = receiver?;
+        let extended =
+            match self.eval_receiver(site.place, site.env, site.reader.language, receiver) {
+                Some(Found::Type(ty)) => Extended::Type(ty),
+                Some(Found::Module(_)) => return None,
+                None => match receiver {
+                    Recv::Local(name) if let Some(declared) = site.outside.get(name) => {
+                        Extended::Value(declared)
+                    }
+                    Recv::Path(path)
+                        if let [name] = path.as_slice()
+                            && let Some(declared) = site.outside.get(name) =>
+                    {
+                        Extended::Value(declared)
+                    }
+                    Recv::Path(path)
+                        if self.path_ref(site.place, site.env, path).is_none()
+                            && let Some(last) = path.last()
+                            && last.chars().next().is_some_and(char::is_uppercase) =>
+                    {
+                        Extended::Class(last)
+                    }
+                    _ => Extended::Unknown,
+                },
+            };
+        self.extension_for(site.place, extended, name)
     }
 
     /// The symbol of the def a path names, or the path it stands for outside
