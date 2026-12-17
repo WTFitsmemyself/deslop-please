@@ -13,6 +13,7 @@
 
 mod emit;
 mod env;
+mod lambda;
 mod overload;
 mod scope;
 mod types;
@@ -47,6 +48,7 @@ pub fn bind(
     binder.bind_jvm(&files);
     binder.add_overloads(&files);
     binder.name_symbols(&files);
+    binder.bind_lambdas(&files);
     for (index, file) in files.iter_mut().enumerate() {
         binder.bind_file(index, file);
     }
@@ -70,6 +72,8 @@ struct Entry {
     parent: Option<usize>,
     /// The file and the declaration of it, for a declaration.
     decl: Option<(usize, usize)>,
+    /// The language lets code outside its module or type name it.
+    exported: bool,
     symbol: String,
 }
 
@@ -161,6 +165,8 @@ struct Binder {
     /// The workspace types a Java or Kotlin type extends and implements,
     /// whose members it has too.
     supertypes: HashMap<usize, Vec<usize>>,
+    /// What each Kotlin function gives the lambdas it takes, by its symbol.
+    lambdas: HashMap<String, Vec<Option<lambda::Lambda>>>,
     /// The last names of the types outside the workspace a Kotlin type
     /// extends and implements, whose extensions it may call.
     outside_supertypes: HashMap<usize, Vec<String>>,
@@ -206,6 +212,7 @@ impl Binder {
             return_tuple_types: HashMap::new(),
             module_extensions: HashMap::new(),
             supertypes: HashMap::new(),
+            lambdas: HashMap::new(),
             outside_supertypes: HashMap::new(),
             member_names: HashSet::new(),
             overloads: HashMap::new(),
@@ -360,6 +367,7 @@ impl Binder {
                 kind,
                 parent: None,
                 decl: None,
+                exported: true,
                 symbol: String::new(),
             });
             self.module_entries.insert(id, entry);
@@ -412,6 +420,7 @@ impl Binder {
                     kind: decl.def.kind,
                     parent: None,
                     decl: Some((index, at)),
+                    exported: decl.def.exported,
                     symbol: String::new(),
                 });
                 self.files[index].decls.push(entry);
