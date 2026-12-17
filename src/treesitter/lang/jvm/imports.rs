@@ -205,6 +205,7 @@ mod tests {
             .clone();
         let imports = Imports::default();
         let display = |resolved: Option<ResolvedImport>| match resolved {
+            Some(ResolvedImport::File { path, .. }) => path,
             Some(ResolvedImport::Module {
                 module, item_name, ..
             }) => format!(
@@ -284,6 +285,7 @@ mod tests {
             Some(ResolvedImport::Module { module, .. } | ResolvedImport::Member { module, .. }) => {
                 layout.tree.display(module)
             }
+            Some(ResolvedImport::File { path, .. }) => path,
             None => "none".to_owned(),
         };
         assert_eq!(
@@ -345,6 +347,7 @@ mod tests {
             Some(ResolvedImport::Module { module, .. } | ResolvedImport::Member { module, .. }) => {
                 layout.tree.display(module)
             }
+            Some(ResolvedImport::File { path, .. }) => path,
             None => "none".to_owned(),
         };
         assert_eq!(

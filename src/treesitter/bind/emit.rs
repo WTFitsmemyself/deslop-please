@@ -20,10 +20,10 @@ use super::lambda::Lambda;
 use super::scope::Place;
 
 /// Where the code being bound is written.
-#[derive(Clone, Copy)]
 struct Site<'a> {
     place: Place,
     env: &'a Env,
+    cpp: Option<super::cpp::Site<'a>>,
     /// The Kotlin locals declared with a type outside the workspace.
     outside: &'a Outside,
     scope: Scope,
@@ -48,8 +48,8 @@ struct Site<'a> {
 impl Binder {
     /// A symbol for every def: modules first, then each file's declarations
     /// in order, each made unique by a `#2`, `#3` when it would not be.
-    pub(super) fn name_symbols(&mut self, files: &[Lowered]) {
-        for entry in 0..self.entries.len() {
+    pub(super) fn name_symbols(&mut self, definitions: &[usize], files: &[Lowered]) {
+        for &entry in definitions {
             let symbol = self.symbol_for(entry, files);
             let mut unique = symbol.clone();
             let mut count = 1;
@@ -121,54 +121,34 @@ impl Binder {
             bodies,
             ..
         } = file;
-        let receivers: Vec<Option<String>> = decls
-            .iter()
-            .map(|decl| {
-                decl.def
-                    .params
-                    .first()
-                    .filter(|param| param.receiver)
-                    .map(|param| param.name.clone())
-            })
-            .collect();
-        let imports: &[Import] = imports;
         let language = *language;
-        fn reader<'a>(
-            language: Language,
-            receiver: Option<&'a str>,
-            imports: &'a [Import],
-        ) -> Reader<'a> {
-            Reader {
-                language,
-                receiver,
-                imports,
-            }
-        }
-        let envs: Vec<Env> = decls
-            .iter()
-            .enumerate()
-            .map(|(at, decl)| match decl.def.kind {
-                DefKind::Impl => Env::new(),
-                _ => self.local_env(
-                    index,
-                    decl,
-                    self.files[index].decls[at],
-                    reader(language, receivers[at].as_deref(), imports),
-                ),
-            })
-            .collect();
-        let outsides: Vec<Outside> = decls
-            .iter()
-            .enumerate()
-            .map(|(at, decl)| match (language, decl.def.kind) {
+        let file_reader = Reader {
+            language,
+            receiver: None,
+            imports,
+        };
+        for (at, decl) in decls.iter_mut().enumerate() {
+            let receiver = decl
+                .def
+                .params
+                .first()
+                .filter(|param| param.receiver)
+                .map(|param| param.name.clone());
+            let reader = Reader {
+                receiver: receiver.as_deref(),
+                ..file_reader
+            };
+            let env = if decl.def.kind == DefKind::Impl || language == Language::Cpp {
+                Env::new()
+            } else {
+                self.local_env(index, decl, self.files[index].decls[at], reader)
+            };
+            let outside = match (language, decl.def.kind) {
                 (Language::Kotlin, kind) if kind != DefKind::Impl => {
                     self.outside_locals(index, decl, self.files[index].decls[at])
                 }
                 _ => Outside::new(),
-            })
-            .collect();
-        let defs = decls.iter_mut().zip(&envs).zip(&outsides).zip(&receivers);
-        for (at, (((decl, env), outside), receiver)) in defs.enumerate() {
+            };
             let swift_implicit_self = language == Language::Swift
                 && (receiver.as_deref() == Some("self")
                     || (decl.def.kind == DefKind::Function
@@ -177,12 +157,14 @@ impl Binder {
             let jvm_implicit_this = matches!(language, Language::Java | Language::Kotlin)
                 && (decl.def.params.first().is_some_and(|p| p.name == "this")
                     || matches!(decl.def.kind, DefKind::Type | DefKind::Field));
-            let site = Site {
+            let mut site = Site {
                 place: self.place(index, decl.scope),
-                env,
-                outside,
+                env: &env,
+                cpp: (language == Language::Cpp)
+                    .then(|| self.cpp_site(index, at, &decl.def.params)),
+                outside: &outside,
                 scope: decl.scope,
-                reader: reader(language, receiver.as_deref(), imports),
+                reader,
                 swift_implicit_self,
                 jvm_implicit_this,
                 this: env.get("this").copied(),
@@ -211,18 +193,19 @@ impl Binder {
                 .chain(defaults)
                 .chain(&mut def.body)
             {
-                self.bind_node(&site, node, None, None);
+                self.bind_body(&mut site, node);
             }
         }
         let empty = Env::new();
         let no_outside = Outside::new();
         for (scope, body) in bodies.iter_mut() {
-            let site = Site {
+            let mut site = Site {
                 place: self.place(index, *scope),
                 env: &empty,
+                cpp: (language == Language::Cpp).then(|| self.cpp_site(index, decls.len(), &[])),
                 outside: &no_outside,
                 scope: *scope,
-                reader: reader(language, None, imports),
+                reader: file_reader,
                 swift_implicit_self: false,
                 jvm_implicit_this: false,
                 this: None,
@@ -231,25 +214,26 @@ impl Binder {
                 imports,
                 inline_modules,
             };
-            self.bind_node(&site, body, None, None);
+            self.bind_body(&mut site, body);
         }
     }
 
     fn bind_type(&self, site: &Site<'_>, ty: &mut ir::Type) {
-        if asks(ty.symbol.as_ref()) {
-            let path = site.reader.segments(&ty.name);
-            ty.symbol = self.path_symbol(site, &path, false);
+        if let Some(cpp) = &site.cpp {
+            self.bind_cpp_type(cpp, ty);
+            return;
         }
-        ty.form = match ty.symbol.as_deref() {
-            Some("std::option::Option" | "core::option::Option" | "typing.Optional") => {
-                Some(ir::Form::Optional)
-            }
-            Some("typing.Union") => Some(ir::Form::Union),
-            Some("typing.Tuple") => Some(ir::Form::Tuple),
-            _ => ty.form,
-        };
-        for arg in &mut ty.args {
-            self.bind_type(site, arg);
+        super::types::resolve_type(ty, &|ty| {
+            let path = site.reader.segments(&ty.name);
+            self.path_symbol(site, &path, false)
+        });
+    }
+
+    fn bind_body(&self, site: &mut Site<'_>, node: &mut ir::Node) {
+        if let Some(cpp) = &mut site.cpp {
+            self.bind_cpp_node(cpp, node, false);
+        } else {
+            self.bind_node(site, node, None, None);
         }
     }
 
@@ -459,6 +443,7 @@ impl Binder {
             env: &env,
             outside: outside.as_ref().unwrap_or(site.outside),
             receivers: &receivers,
+            cpp: None,
             ..*site
         };
         if let Some(ty) = &mut node.ty {
@@ -743,7 +728,7 @@ impl Binder {
     }
 
     /// The workspace's IR, out of the bound files.
-    pub(super) fn emit(&self, files: Vec<Lowered>) -> ir::Workspace {
+    pub(super) fn emit(&self, definitions: Vec<usize>, files: Vec<Lowered>) -> ir::Workspace {
         let mut module_bodies: HashMap<NodeId, (String, u32, Vec<ir::Node>)> = HashMap::new();
         let mut out_files = Vec::new();
         let mut decl_defs: Vec<Option<ir::Def>> = Vec::new();
@@ -791,8 +776,9 @@ impl Binder {
             });
         }
         let root = self.tree.root();
-        let mut defs = Vec::with_capacity(self.entries.len());
-        for (at, entry) in self.entries.iter().enumerate() {
+        let mut defs = Vec::with_capacity(definitions.len());
+        for at in definitions {
+            let entry = &self.entries[at];
             let inside = Some(entry.owner)
                 .filter(|&owner| owner != root)
                 .map(|owner| self.module_symbol(owner));
@@ -870,7 +856,7 @@ fn specified(site: &Site<'_>, name: &str) -> Option<String> {
     let import = site.imports.iter().find(|import| match &import.kind {
         ImportKind::Named { name: named, alias } => alias.as_deref().unwrap_or(named) == name,
         ImportKind::Namespace { alias } | ImportKind::Default { alias } => alias == name,
-        ImportKind::Glob | ImportKind::SideEffect => false,
+        ImportKind::Glob | ImportKind::SideEffect | ImportKind::Include { .. } => false,
     })?;
     let specifier = import.specifier.as_deref()?;
     let module = specifier.strip_prefix("node:").unwrap_or(specifier);
@@ -900,7 +886,7 @@ fn binding(import: &Import, language: Language) -> Option<(&str, Vec<String>)> {
             }
             Some((alias.as_deref().unwrap_or(name), path))
         }
-        ImportKind::Glob | ImportKind::SideEffect => None,
+        ImportKind::Glob | ImportKind::SideEffect | ImportKind::Include { .. } => None,
     }
 }
 
