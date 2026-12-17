@@ -387,6 +387,107 @@ fun Store.second(): Int = kind("") + items.size
     }
 
     #[test]
+    fn an_enum_constant_or_object_a_property_holds_is_read_not_leaked() {
+        let temp = TempWorkspace::new("kotlin-enum-field");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/kotlin/q/Ev.kt",
+            r#"
+package q
+
+enum class Kind {
+    A,
+    B;
+
+    var hits = 0
+
+    fun next(): Kind = if (this == A) B else A
+
+    fun bump() {
+        hits++
+    }
+}
+
+object Registry {
+    val names = mutableListOf<String>()
+
+    fun add(name: String) {
+        names.add(name)
+    }
+}
+
+class Ev {
+    private var kind: Kind = Kind.A
+    private val registry: Registry = Registry
+    private var last: Kind = Kind.B
+    var state: Kind? = null
+    private var hits = 0
+
+    fun kind(): Kind = kind
+
+    fun registry(): Registry = registry
+
+    fun setLast(value: Kind) {
+        last = value
+    }
+
+    fun hit() {
+        hits++
+        if (kind == Kind.B) hits--
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/app/App.kt",
+            r#"
+package app
+
+import q.Ev
+import q.Kind
+
+class App {
+    fun use(e: Ev): Boolean {
+        val named = when (e.kind()) {
+            Kind.A -> true
+            Kind.B -> false
+        }
+        return named ||
+            e.kind() == Kind.A ||
+            e.kind().ordinal == 0 ||
+            e.kind().next() == Kind.B ||
+            e.state?.next() == Kind.A
+    }
+
+    fun change(e: Ev) {
+        e.setLast(Kind.A)
+    }
+
+    // What changes is the constant's or the object's own state, not Ev's.
+    fun count(e: Ev) {
+        e.kind().bump()
+        e.registry().add("x")
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let leaks: Vec<String> = crate::lint::check(&program, None)
+            .into_iter()
+            .filter(|d| d.lint == crate::lint::Lint::FieldLeak)
+            .map(|d| d.key)
+            .collect();
+        assert_eq!(
+            leaks,
+            ["x.q.Ev::last"],
+            "only writing an enum property leaks it, not calling the constant or the object it holds"
+        );
+    }
+
+    #[test]
     fn a_simple_name_is_read_through_the_imports_of_its_own_file() {
         let temp = TempWorkspace::new("kotlin-file-imports");
         let root = temp.path();
