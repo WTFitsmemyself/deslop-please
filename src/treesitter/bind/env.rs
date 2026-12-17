@@ -307,6 +307,14 @@ impl Reader<'_> {
     }
 }
 
+/// `ty` written on `line`, naming nothing.
+fn unnamed(mut ty: ir::Type, line: u32) -> ir::Type {
+    ty.symbol = None;
+    ty.line = line;
+    ty.args = ty.args.into_iter().map(|arg| unnamed(arg, line)).collect();
+    ty
+}
+
 /// The path of the type `new(T)` is given, through a pointer or
 /// parentheses.
 fn type_path(node: &ir::Node) -> Option<&str> {
@@ -461,6 +469,91 @@ impl Binder {
                 break;
             }
         }
+    }
+
+    /// The type each untyped Kotlin field holds when its value is a call of
+    /// a Kotlin function of the workspace that writes what it returns: `val
+    /// label = line(x)` holds what `line` returns. Taken once every file is
+    /// bound, it names nothing: the field's file never writes it, and a type
+    /// it does not write is no use of what it names. A Java field always
+    /// writes its type. Only a type that holds whatever the call is is
+    /// taken: not one of a function another language writes, whose names
+    /// read otherwise, nor one of an overloaded function, which the call
+    /// may not be, nor one a call fills in or a delegate stands for.
+    ///
+    /// The lowering takes a call of a capitalized name for a constructor;
+    /// when the name is a function's, `Button()`, the type it gave names
+    /// that function, and is replaced by what the function returns, or by
+    /// none.
+    pub(super) fn returned_field_types(
+        &self,
+        files: &[Lowered],
+    ) -> Vec<(usize, usize, Option<ir::Type>)> {
+        let mut found = Vec::new();
+        let mut functions: HashMap<(NodeId, Option<usize>, &str), usize> = HashMap::new();
+        for entry in self
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == DefKind::Function)
+        {
+            *functions
+                .entry((entry.owner, entry.parent, entry.name.as_str()))
+                .or_default() += 1;
+        }
+        for (index, file) in files.iter().enumerate() {
+            if file.language != Language::Kotlin {
+                continue;
+            }
+            let reader = Reader {
+                language: file.language,
+                receiver: None,
+                imports: &file.imports,
+            };
+            for (at, decl) in file.decls.iter().enumerate() {
+                let (DefKind::Field, Some(body)) = (decl.def.kind, &decl.def.body) else {
+                    continue;
+                };
+                if file.opaque.contains(&at) {
+                    continue;
+                }
+                let Some(Value::Call(callee)) = reader.value(body) else {
+                    continue;
+                };
+                let entry = self.files[index].decls[at];
+                let place = self.place(index, decl.scope);
+                let env: Env = self
+                    .self_type(entry)
+                    .map(|ty| ("this".to_owned(), ty))
+                    .into_iter()
+                    .collect();
+                let Some(function) = self
+                    .resolve_callee(place, &env, reader.language, &callee)
+                    .map(|function| &self.entries[function])
+                    .filter(|function| function.kind == DefKind::Function)
+                else {
+                    continue;
+                };
+                let named = decl.def.ty.as_ref().map(|ty| ty.symbol.as_ref());
+                if named.is_some_and(|symbol| symbol != Some(&function.symbol)) {
+                    continue;
+                }
+                let returned = function
+                    .decl
+                    .filter(|_| {
+                        functions[&(function.owner, function.parent, function.name.as_str())] == 1
+                    })
+                    .filter(|&(file, at)| {
+                        files[file].language == Language::Kotlin
+                            && !files[file].opaque.contains(&at)
+                    })
+                    .and_then(|(file, at)| files[file].decls[at].def.ty.as_ref())
+                    .map(|returned| unnamed(returned.clone(), decl.def.line));
+                if returned.is_some() || named.is_some() {
+                    found.push((index, at, returned));
+                }
+            }
+        }
+        found
     }
 
     fn init_type(&self, reader: Reader<'_>, place: Place, env: &Env, init: &Init) -> Option<usize> {

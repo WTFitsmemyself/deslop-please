@@ -1006,4 +1006,277 @@ class Report {
         // Writing a property and calling a method on a mutable `Date` stay leaks.
         assert_eq!(leaks, ["shop.p.Run::limit", "shop.p.Run::seen"]);
     }
+
+    #[test]
+    fn an_untyped_property_takes_its_type_from_its_value() {
+        let temp = TempWorkspace::new("kotlin-inferred");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/kotlin/k/Text.kt",
+            "package k\n\nfun line(s: String): String = s\n",
+        );
+        write(
+            root,
+            "src/main/kotlin/k/Holder.kt",
+            r#"
+package k
+
+class Item(val id: Int)
+
+class Holder {
+    private val label = "a"
+    private val template = "a${label}"
+    private val count = 1
+    private val big = 1L
+    private val ratio = 1.5
+    private val small = 1.5f
+    private val flag = true
+    private val letter = 'c'
+    private val negative = -1
+    private val item = Item(1)
+    private val items = mutableListOf<Item>()
+    private val names = listOf("a")
+    private val index = mutableMapOf<String, Item>()
+    private val table = HashMap<String, Item>()
+    private val list = ArrayList<Item>()
+    private val tags = mutableSetOf<String>()
+    private val text = line("x")
+    private val made = make()
+    private val lazyText by lazy { line("x") }
+    private val unknown = compute()
+    private val missing = absent()
+
+    fun make(): Item = Item(2)
+    fun compute() = 1
+}
+"#,
+        );
+        let workspace = crate::treesitter::ir(root, &Configuration::default(), &[Language::Kotlin])
+            .expect("ir builds");
+        let problems = crate::ir::validate(&workspace);
+        assert!(problems.is_empty(), "invalid IR: {problems:?}");
+        let written = |ty: &crate::ir::Type| -> String {
+            if ty.args.is_empty() {
+                return ty.name.clone();
+            }
+            let args: Vec<String> = ty
+                .args
+                .iter()
+                .map(|arg| {
+                    if arg.args.is_empty() {
+                        arg.name.clone()
+                    } else {
+                        format!("{}<..>", arg.name)
+                    }
+                })
+                .collect();
+            format!("{}<{}>", ty.name, args.join(", "))
+        };
+        let ty = |name: &str| {
+            let name = format!("Holder::{name}");
+            let def = workspace
+                .defs
+                .iter()
+                .find(|def| def.name == name)
+                .unwrap_or_else(|| panic!("no def `{name}`"));
+            def.ty.as_ref().map(written)
+        };
+        for (name, expected) in [
+            ("label", "String"),
+            ("template", "String"),
+            ("count", "Int"),
+            ("big", "Long"),
+            ("ratio", "Double"),
+            ("small", "Float"),
+            ("flag", "Boolean"),
+            ("letter", "Char"),
+            ("negative", "Int"),
+            ("item", "Item"),
+            ("items", "MutableList<Item>"),
+            ("names", "List"),
+            ("index", "MutableMap<String, Item>"),
+            ("table", "HashMap<String, Item>"),
+            ("list", "ArrayList<Item>"),
+            ("tags", "MutableSet<String>"),
+            ("text", "String"),
+            ("made", "Item"),
+        ] {
+            assert_eq!(ty(name).as_deref(), Some(expected), "{name}");
+        }
+        for name in ["lazyText", "unknown", "missing"] {
+            assert_eq!(ty(name), None, "{name} says nothing of its type");
+        }
+        let item_symbol = |name: &str| {
+            let name = format!("Holder::{name}");
+            let def = workspace.defs.iter().find(|def| def.name == name)?;
+            def.ty.as_ref()?.symbol.clone()
+        };
+        assert!(
+            item_symbol("item").is_some_and(|symbol| symbol.ends_with("Item")),
+            "a constructor's type names the workspace type it makes"
+        );
+        assert_eq!(
+            item_symbol("made"),
+            None,
+            "a type a call returns names nothing its file does not write"
+        );
+    }
+
+    #[test]
+    fn an_untyped_property_takes_no_type_its_call_may_not_return() {
+        let temp = TempWorkspace::new("kotlin-uninferred");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/java/k/Text.java",
+            "package k;\n\npublic class Text {\n    public static String line(String s) { return s; }\n}\n",
+        );
+        write(
+            root,
+            "src/main/kotlin/k/Lib.kt",
+            r#"
+package k
+
+import kotlin.properties.ReadOnlyProperty
+
+fun <T> first(xs: List<T>): T = xs[0]
+fun <T> wrap(x: T): MutableList<T> = mutableListOf(x)
+fun over(): String = ""
+fun over(x: Int): MutableList<Int> = mutableListOf(x)
+fun delegate(): ReadOnlyProperty<Any?, String> = ReadOnlyProperty { _, _ -> "" }
+fun Button(): Int = 1
+fun Widget(): Widget = Widget()
+fun <T> Gadget(): T = TODO()
+
+class Widget
+class Box<T>(val v: T) {
+    fun get(): T = v
+    fun all(): MutableList<T> = mutableListOf(v)
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/k/Holder.kt",
+            r#"
+package k
+
+class Holder {
+    private val box = Box(1)
+    private val generic = first(listOf("x"))
+    private val genericList = wrap(1)
+    private val member = box.get()
+    private val memberList = box.all()
+    private val overloaded = over()
+    private val delegated by delegate()
+    private val java = Text.line("x")
+    private val chosen = if (box.v > 0) "a" else "b"
+    private val lambda = { 1 }
+    private val button = Button()
+    private val widget = Widget()
+    private val gadget = Gadget<String>()
+}
+"#,
+        );
+        let workspace = crate::treesitter::ir(
+            root,
+            &Configuration::default(),
+            &[Language::Java, Language::Kotlin],
+        )
+        .expect("ir builds");
+        let problems = crate::ir::validate(&workspace);
+        assert!(problems.is_empty(), "invalid IR: {problems:?}");
+        let ty = |name: &str| {
+            let name = format!("Holder::{name}");
+            let def = workspace
+                .defs
+                .iter()
+                .find(|def| def.name == name)
+                .unwrap_or_else(|| panic!("no def `{name}`"));
+            def.ty
+                .as_ref()
+                .map(|ty| (ty.name.clone(), ty.symbol.clone()))
+        };
+        for name in [
+            "generic",
+            "genericList",
+            "member",
+            "memberList",
+            "overloaded",
+            "delegated",
+            "java",
+            "chosen",
+            "lambda",
+            "gadget",
+        ] {
+            assert_eq!(ty(name), None, "{name} may hold another type");
+        }
+        assert_eq!(
+            ty("button"),
+            Some(("Int".to_owned(), None)),
+            "a capitalized function gives what it returns, not itself"
+        );
+        assert_eq!(
+            ty("widget").map(|(name, _)| name).as_deref(),
+            Some("Widget")
+        );
+    }
+
+    #[test]
+    fn an_untyped_property_is_read_by_its_value_in_field_leak() {
+        let temp = TempWorkspace::new("kotlin-inferred-leak");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/kotlin/p/q/Queue.kt",
+            r#"
+package p.q
+
+fun line(s: String): String = s
+
+class Item(val id: Int)
+
+class Queue(private val limit: Int) {
+    val label = line("q")
+    private val items = mutableListOf<Item>()
+    fun full(): Boolean = items.size >= limit
+    fun items(): MutableList<Item> = items
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/p/app/App.kt",
+            r#"
+package p.app
+
+import p.q.Item
+import p.q.Queue
+
+fun push(q: Queue, x: Item) {
+    q.items().add(x)
+}
+
+fun shout(q: Queue): String = q.label.uppercase()
+"#,
+        );
+        let program = build(root);
+        let leaks: Vec<String> = crate::lint::check(&program, None)
+            .into_iter()
+            .filter(|d| d.lint == crate::lint::Lint::FieldLeak)
+            .map(|d| d.key)
+            .collect();
+        assert!(
+            leaks.iter().any(|key| key.ends_with("Queue::items")),
+            "the list a getter hands out is written outside: {leaks:?}"
+        );
+        assert!(
+            !leaks.iter().any(|key| key.ends_with("Queue::label")),
+            "a method of a `String` only reads it: {leaks:?}"
+        );
+    }
 }

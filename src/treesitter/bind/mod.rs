@@ -48,6 +48,9 @@ pub fn bind(
     for (index, file) in files.iter_mut().enumerate() {
         binder.bind_file(index, file);
     }
+    for (file, at, ty) in binder.returned_field_types(&files) {
+        files[file].decls[at].def.ty = ty;
+    }
     binder.emit(files)
 }
 
