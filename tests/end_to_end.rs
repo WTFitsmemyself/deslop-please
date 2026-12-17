@@ -872,6 +872,73 @@ fn a_typescript_workspace_reports_its_cycles_tangles_and_leaks() {
 }
 
 #[test]
+fn a_typescript_config_that_cannot_be_loaded_is_warned_about_and_its_files_still_checked() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("unresolved-tsconfig");
+    if root.exists() {
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    let app = root.join("app");
+    std::fs::create_dir_all(app.join("src/a")).unwrap();
+    std::fs::create_dir_all(app.join("src/b")).unwrap();
+    std::fs::create_dir_all(root.join("healthy")).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"private":true,"workspaces":["app","healthy"]}"#,
+    )
+    .unwrap();
+    std::fs::write(app.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(root.join("healthy/package.json"), r#"{"name":"healthy"}"#).unwrap();
+    std::fs::write(root.join("healthy/index.ts"), "export const version = 1;").unwrap();
+    std::fs::write(
+        app.join("src/a/a.ts"),
+        "import { b } from '../b/b'; export const a = (): number => b() + 1;",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("src/b/b.ts"),
+        "import { a } from '../a/a'; export const b = (): number => a() - 1;",
+    )
+    .unwrap();
+
+    let check = || run(&root, &["--lang", "ts"]);
+    let config = app.join("tsconfig.json");
+    for missing in ["./missing.json", "@scope/config/tsconfig"] {
+        std::fs::write(
+            &config,
+            format!(r#"{{"extends":"{missing}","include":["src/**/*"]}}"#),
+        )
+        .unwrap();
+        // As on a fresh checkout, with no `node_modules` to resolve from.
+        let unloaded = check();
+        assert_eq!(unloaded.code, Some(1), "{}", unloaded.stderr);
+        assert!(unloaded.stdout.contains("error[module-cycle]"));
+        let warnings: Vec<&str> = unloaded
+            .stderr
+            .lines()
+            .filter(|line| line.contains("warning: cannot load the TypeScript config of `app/src/"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{}", unloaded.stderr);
+        assert!(warnings[0].contains(missing.trim_start_matches("./")));
+    }
+
+    std::fs::write(app.join("base.json"), "{}").unwrap();
+    std::fs::write(
+        &config,
+        r#"{"extends":"./base.json","include":["src/**/*"]}"#,
+    )
+    .unwrap();
+    let cycle = check();
+    assert_eq!(cycle.code, Some(1));
+    assert!(cycle.stdout.contains("error[module-cycle]"));
+    assert!(!cycle.stderr.contains("warning"), "{}", cycle.stderr);
+
+    std::fs::write(app.join("src/b/b.ts"), "export const b = (): number => 0;").unwrap();
+    let clean = check();
+    assert_eq!(clean.code, Some(0));
+    assert!(clean.stdout.contains("deslop-please: ok"));
+}
+
+#[test]
 fn typescript_array_mutation_untyped_getters_and_default_class_leaks_are_caught() {
     let workspace = workspace("typescript", None, "typescript-regressions");
     // Mutating an array field via `.push()` leaks `items`, and an untyped getter
