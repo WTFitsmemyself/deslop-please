@@ -278,14 +278,29 @@ impl Binder {
         }
     }
 
-    /// A module all of whose files are test code is test code.
+    /// A module all of whose files are test code is test code, unless main
+    /// code is beneath it: everything beneath a test module is test code, and
+    /// a Go, Java or Kotlin package, or a directory, holds its own files only.
+    /// A Rust module beneath test code needs no mark from here: its frontend
+    /// already gives its files the test code they are declared in.
     fn mark_test_only_modules(&mut self) {
         let mut modules: HashMap<NodeId, bool> = HashMap::new();
+        let mut main_beneath: HashSet<NodeId> = HashSet::new();
         for context in &self.files {
             *modules.entry(context.module).or_insert(true) &= context.test;
+            if !context.test {
+                for ancestor in self.tree.ancestors(context.module).skip(1) {
+                    if !main_beneath.insert(ancestor) {
+                        break;
+                    }
+                }
+            }
         }
         for (module, all_test) in modules {
-            if all_test && self.tree.node(module).kind == NodeKind::Module {
+            if all_test
+                && self.tree.node(module).kind == NodeKind::Module
+                && !main_beneath.contains(&module)
+            {
                 self.tree.node_mut(module).test = true;
             }
         }
