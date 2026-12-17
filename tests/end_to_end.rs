@@ -38,20 +38,6 @@ fn copy_directory(from: &Path, to: &Path) {
     }
 }
 
-/// A fresh workspace holding only `files`, written relative to its root.
-fn scratch(test: &str, files: &[(&str, &str)]) -> PathBuf {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
-    if root.exists() {
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-    for (path, contents) in files {
-        let path = root.join(path);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, contents).unwrap();
-    }
-    root
-}
-
 struct Run {
     code: Option<i32>,
     stdout: String,
@@ -267,17 +253,41 @@ fn a_leaked_field_leaks_however_it_is_reached_and_not_once_the_type_does_the_wor
         "field-leak runqueue::queue::ring::RunQueue::head",
         "field-leak runqueue::queue::ring::RunQueue::items",
     ];
-    for variant in ["getters", "let_getters", "pasted", "tuple_getter"] {
+    for variant in [
+        "getters",
+        "let_getters",
+        "pasted",
+        "tuple_getter",
+        "trait_getters",
+    ] {
         assert_eq!(
             variant_keys("field_leak", Some(variant)),
             leaked,
             "{variant}"
         );
     }
+    // A getter written for a trait hands out its type's field like one
+    // written in the type's own `impl`, and the note names the impl.
+    let trait_getters = run(
+        &workspace("field_leak", Some("trait_getters"), "field_leak_trait"),
+        &[],
+    );
+    assert!(trait_getters.stdout.contains(
+        "= note: src/sched/policy.rs:7:1: `runqueue::sched::policy::admit`, \
+         through `<RunQueue as View>::items_mut`"
+    ));
     // `all_pub` has no private field that syntax-only analysis can prove is
     // kept (preventing false positives on all-`pub` DTOs); the rest either move
-    // work into the type, forward through a field, or only read a value.
-    for variant in ["all_pub", "real", "passed_on", "read", "lent_read"] {
+    // work into the type, forward through a field, only read a value, or reach
+    // the fields only through a trait bound, which names no type.
+    for variant in [
+        "all_pub",
+        "real",
+        "passed_on",
+        "read",
+        "lent_read",
+        "trait_bound",
+    ] {
         assert_eq!(
             variant_keys("field_leak", Some(variant)),
             Vec::<String>::new(),
@@ -356,84 +366,6 @@ fn lending_getter_bound_to_a_local_and_field_forwarding_to_getter_still_leak() {
         keys(&workspace),
         ["field-leak runqueue::queue::ring::Inner::items"]
     );
-}
-
-#[test]
-fn an_accessor_written_for_a_trait_impl_lends_the_field_it_returns() {
-    // A method of `impl Trait for Type` is not a forwarder, since a call may
-    // land on another implementor, but it still hands out a field of `Type`.
-    let workspace = scratch(
-        "trait-impl-accessor",
-        &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
-            ),
-            ("src/lib.rs", "pub mod q;\npub mod user;\n"),
-            (
-                "src/q.rs",
-                r#"pub struct Q {
-    pub(crate) items: Vec<u32>,
-    pub(crate) names: Vec<u32>,
-    pub(crate) tag: u32,
-    limit: usize,
-}
-
-impl Q {
-    pub fn full(&self) -> bool {
-        self.items.len() + self.names.len() >= self.limit
-    }
-
-    pub fn names_mut(&mut self) -> &mut Vec<u32> {
-        &mut self.names
-    }
-}
-
-pub trait ViewMut {
-    fn items_mut(&mut self) -> &mut Vec<u32>;
-}
-
-impl ViewMut for Q {
-    fn items_mut(&mut self) -> &mut Vec<u32> {
-        &mut self.items
-    }
-}
-"#,
-            ),
-            (
-                "src/user.rs",
-                r#"use crate::q::{Q, ViewMut};
-
-pub fn through_trait(q: &mut Q) {
-    q.items_mut().push(1);
-}
-
-pub fn through_inherent(q: &mut Q) {
-    q.names_mut().push(1);
-}
-
-pub fn direct(q: &mut Q) {
-    q.tag += 1;
-}
-"#,
-            ),
-        ],
-    );
-    // `items` has the getter body `names` has; only the impl it is written in
-    // differs, so it must be reported too.
-    assert_eq!(
-        keys(&workspace),
-        [
-            "field-leak fx::q::Q::items",
-            "field-leak fx::q::Q::names",
-            "field-leak fx::q::Q::tag",
-        ]
-    );
-    let result = run(&workspace, &[]);
-    assert_eq!(result.code, Some(1));
-    assert!(result.stdout.contains(
-        "= note: src/user.rs:4:1: `fx::user::through_trait`, through `<Q as ViewMut>::items_mut`"
-    ));
 }
 
 #[test]
