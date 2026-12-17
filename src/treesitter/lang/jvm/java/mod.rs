@@ -1311,4 +1311,307 @@ class StaticTest {
             "Joda's `Instant` is not `java.time.Instant`"
         );
     }
+
+    #[test]
+    fn a_class_named_like_a_package_hides_the_package_even_without_the_member() {
+        let temp = TempWorkspace::new("java-type-obscures");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        write(
+            root,
+            "src/main/java/p/a/A.java",
+            "package p.a;\n\npublic class A {\n    public static int N = 1;\n}\n",
+        );
+        // `p` is a class of the same package, its supertype outside the
+        // workspace: `p.a` is a member of that class, never the package.
+        write(
+            root,
+            "src/main/java/app/p.java",
+            "package app;\n\npublic class p extends java.util.ArrayList<String> {}\n",
+        );
+        write(
+            root,
+            "src/main/java/app/Use.java",
+            r#"
+package app;
+
+class Use {
+    p.a.A field;
+
+    int read() {
+        return p.a.A.N;
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let n = item(&program, "A::N", ItemKind::Field);
+        let a = item(&program, "A", ItemKind::Type);
+        let read = item(&program, "Use::read", ItemKind::Function);
+        let field = item(&program, "Use::field", ItemKind::Field);
+        assert_eq!(references(&program, read, n), 0);
+        assert_eq!(references(&program, read, a), 0);
+        assert_eq!(references(&program, field, a), 0);
+    }
+
+    #[test]
+    fn a_local_or_a_field_named_like_a_package_hides_the_package() {
+        let temp = TempWorkspace::new("java-obscured");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        write(
+            root,
+            "src/main/java/q/Queue.java",
+            "package q;\n\npublic class Queue {\n    public static final int LIMIT = 8;\n}\n",
+        );
+        write(
+            root,
+            "src/main/java/app/Box.java",
+            "package app;\n\nclass Box {\n    int LIMIT;\n}\n",
+        );
+        write(
+            root,
+            "src/main/java/app/Holder.java",
+            "package app;\n\nclass Holder {\n    Box Queue;\n}\n",
+        );
+        write(
+            root,
+            "src/main/java/app/Shadow.java",
+            r#"
+package app;
+
+class Shadow {
+    Holder q;
+
+    int local(Holder q) {
+        return q.Queue.LIMIT;
+    }
+
+    int field() {
+        return q.Queue.LIMIT;
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let package_limit = item(&program, "Queue::LIMIT", ItemKind::Constant);
+        let box_limit = item(&program, "Box::LIMIT", ItemKind::Field);
+        for name in ["Shadow::local", "Shadow::field"] {
+            let holder = item(&program, name, ItemKind::Function);
+            assert_eq!(references(&program, holder, package_limit), 0, "{name}");
+            assert_eq!(references(&program, holder, box_limit), 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_name_a_file_imports_alone_from_outside_the_workspace_hides_the_package() {
+        let temp = TempWorkspace::new("java-import-obscures");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        write(
+            root,
+            "src/main/java/p/a/A.java",
+            "package p.a;\n\npublic class A {\n    public static int N = 1;\n}\n",
+        );
+        write(
+            root,
+            "src/main/java/app/Hidden.java",
+            r#"
+package app;
+
+import com.lib.p;
+
+class Hidden {
+    int read() {
+        return p.a.A.N;
+    }
+}
+"#,
+        );
+        write(
+            root,
+            "src/main/java/app/Seen.java",
+            r#"
+package app;
+
+class Seen {
+    int read() {
+        return p.a.A.N;
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let n = item(&program, "A::N", ItemKind::Field);
+        let hidden = item(&program, "Hidden::read", ItemKind::Function);
+        let seen = item(&program, "Seen::read", ItemKind::Function);
+        assert_eq!(references(&program, hidden, n), 0);
+        assert_eq!(references(&program, seen, n), 1);
+    }
+
+    #[test]
+    fn a_name_written_with_its_package_names_the_class_of_any_build() {
+        let temp = TempWorkspace::new("java-qualified");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        write(root, "core/build.gradle", "");
+        write(
+            root,
+            "core/src/main/java/p/q/Queue.java",
+            r#"
+package p.q;
+
+public class Queue {
+    public static final int LIMIT = 8;
+    public static int twice(int x) { return 2 * x; }
+    public static Queue create() { return new Queue(); }
+    public void run() {}
+    public static class Inner { public static int SIZE = 1; }
+}
+"#,
+        );
+        write(root, "app/build.gradle", "");
+        write(
+            root,
+            "app/src/main/java/p/app/Main.java",
+            r#"
+package p.app;
+
+class Main {
+    p.q.Queue held;
+
+    int run(p.q.Queue.Inner inner) {
+        p.q.Queue made = new p.q.Queue();
+        made.run();
+        new p.q.Queue().run();
+        p.q.Queue.create().run();
+        Object cast = (p.q.Queue) null;
+        java.util.List<p.q.Queue> all = null;
+        return p.q.Queue.twice(p.q.Queue.LIMIT) + p.q.Queue.Inner.SIZE;
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let run = item(&program, "Main::run", ItemKind::Function);
+        for (name, kind, count) in [
+            ("Queue::run", ItemKind::Function, 3),
+            ("Queue::create", ItemKind::Function, 1),
+            ("Queue::twice", ItemKind::Function, 1),
+            ("Queue::LIMIT", ItemKind::Constant, 1),
+            ("Queue::Inner::SIZE", ItemKind::Field, 1),
+        ] {
+            let target = item(&program, name, kind);
+            assert_eq!(references(&program, run, target), count, "{name}");
+        }
+        let queue = item(&program, "Queue", ItemKind::Type);
+        assert!(
+            references(&program, run, queue) >= 5,
+            "constructors, casts and generics"
+        );
+        let inner = item(&program, "Queue::Inner", ItemKind::Type);
+        assert!(references(&program, run, inner) >= 1);
+        let held = item(&program, "Main::held", ItemKind::Field);
+        assert_eq!(references(&program, held, queue), 1);
+    }
+
+    #[test]
+    fn a_package_outside_the_workspace_names_nothing() {
+        let temp = TempWorkspace::new("java-foreign-package");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        write(
+            root,
+            "src/main/java/java/Local.java",
+            "package java;\n\npublic class Local {}\n",
+        );
+        write(
+            root,
+            "src/main/java/com/mine/Thing.java",
+            "package com.mine;\n\npublic class Thing {\n    public static Thing make() { return null; }\n}\n",
+        );
+        write(
+            root,
+            "src/main/java/app/Use.java",
+            r#"
+package app;
+
+class Use {
+    Object run() {
+        java.util.List<String> all = new java.util.ArrayList<>();
+        return com.vendor.Thing.make();
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let run = item(&program, "Use::run", ItemKind::Function);
+        let thing = item(&program, "Thing", ItemKind::Type);
+        let make = item(&program, "Thing::make", ItemKind::Function);
+        let local = item(&program, "Local", ItemKind::Type);
+        assert_eq!(references(&program, run, thing), 0);
+        assert_eq!(references(&program, run, make), 0);
+        assert_eq!(references(&program, run, local), 0);
+    }
+
+    #[test]
+    fn a_package_two_other_builds_declare_the_class_of_names_nothing() {
+        let temp = TempWorkspace::new("java-qualified-two-builds");
+        let root = temp.path();
+        write(root, "settings.gradle", "rootProject.name = 'x'\n");
+        for build in ["one", "two"] {
+            write(root, &format!("{build}/build.gradle"), "");
+            write(
+                root,
+                &format!("{build}/src/main/java/p/q/Queue.java"),
+                "package p.q;\n\npublic class Queue {\n    public static final int LIMIT = 8;\n}\n",
+            );
+        }
+        write(
+            root,
+            "one/src/main/java/p/one/Own.java",
+            r#"
+package p.one;
+
+class Own {
+    int read() {
+        return p.q.Queue.LIMIT;
+    }
+}
+"#,
+        );
+        write(root, "app/build.gradle", "");
+        write(
+            root,
+            "app/src/main/java/p/app/Main.java",
+            r#"
+package p.app;
+
+class Main {
+    int read() {
+        return p.q.Queue.LIMIT;
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let limits: Vec<ItemId> = program
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.name == "Queue::LIMIT")
+            .map(|(index, _)| ItemId::new(index))
+            .collect();
+        assert_eq!(limits.len(), 2);
+        let main = item(&program, "Main::read", ItemKind::Function);
+        for &limit in &limits {
+            assert_eq!(references(&program, main, limit), 0);
+        }
+        let own = item(&program, "Own::read", ItemKind::Function);
+        let bound: usize = limits
+            .iter()
+            .map(|&limit| references(&program, own, limit))
+            .sum();
+        assert_eq!(bound, 1, "the importing file's own build wins");
+    }
 }
