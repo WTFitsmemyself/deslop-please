@@ -162,6 +162,7 @@ impl Reader<'_> {
             }
             (Language::Swift, Kind::Name) => Recv::Local(node.name().to_owned()),
             (_, Kind::Local) if node.name() == "self" => Recv::SelfValue,
+            (Language::Rust, Kind::Name) => Recv::Path(self.segments(node.name())),
             (_, Kind::Local) => Recv::Local(node.name().to_owned()),
             (_, Kind::Name) if node.name().contains("::") || !node.children.is_empty() => {
                 Recv::Path(self.segments(node.name()))
@@ -492,6 +493,13 @@ impl Binder {
                     .get(*index)
                     .copied()
                     .flatten()
+            }
+            Init::Field { path, name } => {
+                let owner = self
+                    .resolve_path_in_env(place, env, path)
+                    .or_else(|| self.type_from_path(place, env, path))?;
+                let field = self.type_fields.get(&owner)?.get(name)?;
+                self.field_types.get(field).copied()
             }
             Init::VariantPayload { path, index } => {
                 let variant = self.resolve_path_in_env(place, env, path)?;
