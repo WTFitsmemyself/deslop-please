@@ -1,10 +1,10 @@
 //! Forwarders call a workspace function with their parameters or receiver.
 //! Accessors hand out or store fields of their type. Their signatures say
 //! which field types can cross the boundary and whether the values are lent
-//! or copied. A forwarder written for a trait or interface is skipped, since
-//! the call may land on another implementor. So is an accessor written for one
-//! that only copies a field; one that lends a field is kept, since that field
-//! is its own type's however the method is reached.
+//! or copied. A method written for a trait or interface is never a
+//! forwarder, but it can be an accessor: only a call that resolves to that
+//! impl reaches it, and the fields it hands out are its type's whichever
+//! impl it is written in.
 //!
 //! Chains of forwarders are kept acyclic.
 
@@ -38,17 +38,9 @@ pub(super) fn find(program: &Program, code: &Code<'_>) -> HashMap<ItemId, Wrappe
         if wrappers.contains_key(item) || body.computes {
             continue;
         }
-        let Some(wrapper) = accessor(program, code, *item, body) else {
-            continue;
-        };
-        // A call through a trait may land on another implementor, so only a
-        // field this impl lends is known to cross the boundary from its type.
-        if program.items[item.index()].trait_impl
-            && matches!(&wrapper, Wrapper::Accessor { lent, .. } if lent.is_empty())
-        {
-            continue;
+        if let Some(wrapper) = accessor(program, code, *item, body) {
+            wrappers.insert(*item, wrapper);
         }
-        wrappers.insert(*item, wrapper);
     }
     wrappers
 }
