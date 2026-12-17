@@ -199,7 +199,7 @@ impl Binder {
                 .chain(defaults)
                 .chain(&mut def.body)
             {
-                self.bind_node(&site, node, false, None);
+                self.bind_node(&site, node, None, None);
             }
         }
         let empty = Env::new();
@@ -216,7 +216,7 @@ impl Binder {
                 imports,
                 inline_modules,
             };
-            self.bind_node(&site, body, false, None);
+            self.bind_node(&site, body, None, None);
         }
     }
 
@@ -238,9 +238,16 @@ impl Binder {
         }
     }
 
-    /// Bind `node` and what is inside it. `callee`: it is what a call calls;
-    /// `new`: the struct literal it is a field of.
-    fn bind_node(&self, site: &Site<'_>, node: &mut ir::Node, callee: bool, new: Option<&str>) {
+    /// Bind `node` and what is inside it. `args`: it is what a call of that
+    /// many arguments calls; `new`: the struct literal it is a field of.
+    fn bind_node(
+        &self,
+        site: &Site<'_>,
+        node: &mut ir::Node,
+        args: Option<usize>,
+        new: Option<&str>,
+    ) {
+        let callee = args.is_some();
         // In Swift, Java and Kotlin, bind a `Field`'s receiver child first so
         // implicit `self`/`this` bases (`items.add(x)`) are rewritten to
         // `Field("items", [Local("self"/"this")])` before `field_path` or
@@ -251,7 +258,7 @@ impl Binder {
         ) && node.kind == Kind::Field;
         if children_first {
             for child in &mut node.children {
-                self.bind_node(site, child, false, None);
+                self.bind_node(site, child, None, None);
             }
         }
         if asks(node.symbol.as_ref()) {
@@ -306,7 +313,9 @@ impl Binder {
                             .push(ir::Node::named(Kind::Local, node.line, "this"));
                     }
                 }
-                node.symbol = Some(self.entries[entry].symbol.clone());
+                node.symbol = self
+                    .overload(entry, args)
+                    .map(|entry| self.entries[entry].symbol.clone());
                 if let Some(ty) = &mut node.ty {
                     self.bind_type(site, ty);
                 }
@@ -330,10 +339,11 @@ impl Binder {
                                 callee,
                             )
                         })
-                        .or_else(|| self.extension(site, value.as_ref(), node.name()))
-                        .map(|entry| self.entries[entry].symbol.clone());
+                        .or_else(|| self.extension(site, value.as_ref(), node.name()));
                     match found {
-                        Some(symbol) => Some(symbol),
+                        Some(entry) => self
+                            .overload(entry, args)
+                            .map(|entry| self.entries[entry].symbol.clone()),
                         // Go, Python, TypeScript and Swift write a module's or
                         // external type's member as a field of its name.
                         None if site.reader.language != Language::Rust => {
@@ -356,9 +366,15 @@ impl Binder {
                 }
                 _ => {
                     let path = site.reader.segments(node.name());
-                    self.implicit_extension(site, &path)
-                        .map(|entry| self.entries[entry].symbol.clone())
-                        .or_else(|| self.path_symbol(site, &path, callee))
+                    match self
+                        .implicit_extension(site, &path)
+                        .or_else(|| self.path_ref(site.place, site.env, &path))
+                    {
+                        Some(entry) => self
+                            .overload(entry, args)
+                            .map(|entry| self.entries[entry].symbol.clone()),
+                        None => self.external(site, &path, callee),
+                    }
                 }
             };
         }
@@ -368,9 +384,11 @@ impl Binder {
         if !children_first {
             let kind = node.kind;
             let name = node.name.clone();
+            let given = node.children.len().saturating_sub(1);
             for (at, child) in node.children.iter_mut().enumerate() {
                 let new = (kind == Kind::New).then_some(name.as_deref()).flatten();
-                self.bind_node(site, child, kind == Kind::Call && at == 0, new);
+                let args = (kind == Kind::Call && at == 0).then_some(given);
+                self.bind_node(site, child, args, new);
             }
         }
     }

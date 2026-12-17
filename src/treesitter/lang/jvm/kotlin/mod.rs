@@ -1825,4 +1825,161 @@ class Holder(val Queue: Box)
             "another file of the package does not see the import"
         );
     }
+
+    #[test]
+    fn a_call_names_the_overload_that_takes_as_many_arguments() {
+        let temp = TempWorkspace::new("kotlin-overloads");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/kotlin/p/a/Key.kt",
+            r#"
+package p.a
+
+class Key {
+    fun near(): Int = 0
+    fun near(dx: Int, dz: Int = 0): Int = dx + dz
+    fun near(name: String, flag: Boolean, step: Int, vararg more: Int): Int = step
+    fun each(action: (Int) -> Unit) {}
+    fun each(from: Int, action: (Int) -> Unit) {}
+    fun mark(x: Int, y: Int = 0) {}
+    fun mark(name: String) {}
+}
+
+fun make(x: Int): Key = Key()
+fun make(x: Int, z: Int): Key = Key()
+
+fun Key.shift(dx: Int): Int = dx
+fun Key.shift(dx: Int, dz: Int): Int = dx + dz
+"#,
+        );
+        write(
+            root,
+            "src/main/kotlin/p/b/User.kt",
+            r#"
+package p.b
+
+import p.a.make
+import p.a.shift
+
+class User {
+    fun use() {
+        val key = make(1)
+        make(1, 2)
+        key.near()
+        key.near(1)
+        key.near(1, 2)
+        key.near("a", true, 1)
+        key.near("a", true, 1, 2, 3)
+        key.each { }
+        key.each(1) { }
+        key.shift(1)
+        key.shift(1, 2)
+        key.mark(1, 2)
+        key.mark("a")
+        val near = key::near
+    }
+}
+"#,
+        );
+        let program = build(root);
+        let overloads = |name: &str| -> Vec<ItemId> {
+            (0..program.items.len())
+                .map(ItemId::new)
+                .filter(|&id| {
+                    let item = &program.items[id.index()];
+                    item.name == name && item.kind == ItemKind::Function
+                })
+                .collect()
+        };
+        let (make, near, each, shift, mark) = (
+            overloads("make"),
+            overloads("Key::near"),
+            overloads("Key::each"),
+            overloads("shift"),
+            overloads("Key::mark"),
+        );
+        let used = item(&program, "User::use", ItemKind::Function);
+        let named: Vec<(u32, ItemId)> = program
+            .references
+            .iter()
+            .filter(|reference| {
+                reference.holder == Some(used)
+                    && [&make, &near, &each, &shift, &mark]
+                        .iter()
+                        .any(|group| group.contains(&reference.item))
+            })
+            .map(|reference| (reference.line, reference.item))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                (9, make[0]),
+                (10, make[1]),
+                (11, near[0]),
+                (12, near[1]),
+                (13, near[1]),
+                (14, near[2]),
+                (15, near[2]),
+                (16, each[0]),
+                (17, each[1]),
+                (18, shift[0]),
+                (19, shift[1]),
+                (20, mark[0]),
+            ],
+            "a default may be left out, a `vararg` takes any number and a \
+             trailing lambda is an argument; `mark(\"a\")` could be either \
+             `mark` by count, and `key::near` any `near`, so they name none"
+        );
+    }
+
+    #[test]
+    fn extensions_of_two_library_types_of_one_name_are_no_overloads_of_each_other() {
+        let temp = TempWorkspace::new("kotlin-extensions-not-overloads");
+        let root = temp.path();
+        write(root, "settings.gradle.kts", "rootProject.name = \"x\"\n");
+        write(
+            root,
+            "src/main/kotlin/p/Ext.kt",
+            r#"
+package p
+
+fun String.twice(): String = this + this
+fun Int.twice(): Int = 2 * this
+fun String.pad(): String = this
+fun String.pad(width: Int): String = this
+
+fun onText(text: String) = text.twice()
+fun onNumber(number: Int) = number.twice()
+fun padded(text: String) = text.pad(4)
+"#,
+        );
+        let program = build(root);
+        let all = |name: &str| -> Vec<ItemId> {
+            program
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item.name == name && item.kind == ItemKind::Function)
+                .map(|(at, _)| ItemId::new(at))
+                .collect()
+        };
+        let [twice_of_string, twice_of_int] = all("twice")[..] else {
+            panic!("two `twice` extensions");
+        };
+        let [pad, pad_to] = all("pad")[..] else {
+            panic!("two `pad` extensions");
+        };
+        let calls = |caller: &str, target: ItemId| {
+            references(&program, item(&program, caller, ItemKind::Function), target)
+        };
+        assert_eq!(calls("onText", twice_of_string), 1);
+        assert_eq!(calls("onText", twice_of_int), 0);
+        assert_eq!(calls("onNumber", twice_of_int), 1);
+        assert_eq!(calls("onNumber", twice_of_string), 0);
+        // Two extensions of one type are overloads, told apart by count.
+        assert_eq!(calls("padded", pad_to), 1);
+        assert_eq!(calls("padded", pad), 0);
+    }
 }

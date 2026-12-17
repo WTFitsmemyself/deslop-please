@@ -441,7 +441,12 @@ only holds its parts.
   code's own. A name the class does not declare is resolved by binding
   first on the type of `this`, with what that type extends and implements,
   turning an inherited field or method—or one of the type a Kotlin
-  extension extends—into a `field` of `local this`. `new X(a)` is a call of an
+  extension extends—into a `field` of `local this`. A call of a name that
+  several functions of a class, or of a package for one receiver, share
+  names the one that takes as many arguments: a parameter with a default
+  may be left out, and `Item...` or `vararg` takes any number. When more
+  than one does, or none, or the name is not called (`Key::of`), it names
+  none, since their types would choose. `new X(a)` is a call of an
   `other` named `new` holding `X`; in Kotlin `X(a)` calls `X`. A class
   written in code, an anonymous one or an object literal, is an `other`
   named `class` holding a closure for each method. A lambda with no
