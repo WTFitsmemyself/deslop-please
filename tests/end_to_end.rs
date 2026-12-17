@@ -831,6 +831,19 @@ fn a_target_features_or_rustflags_bring_in_the_code_behind_their_cfg() {
 }
 
 #[test]
+fn a_path_dependency_inside_the_workspace_is_a_member_unless_it_is_excluded() {
+    let workspace = workspace("implicit_members", None, "implicit-members");
+    assert_eq!(
+        keys(&workspace),
+        [
+            "module-cycle deep::left,deep::right",
+            "module-cycle inner::left,inner::right",
+            "module-cycle shared::left,shared::right",
+        ]
+    );
+}
+
+#[test]
 fn a_typescript_workspace_reports_its_cycles_tangles_and_leaks() {
     let workspace = workspace("typescript", None, "typescript");
     let result = run(&workspace, &[]);
@@ -1564,5 +1577,18 @@ fn a_feature_named_like_an_optional_dependency_that_dep_names_does_not_turn_it_o
     assert_eq!(
         configured_keys(&workspace, &["--features", "internal"]),
         ["module-cycle a::x,a::y"]
+    );
+}
+
+#[test]
+fn a_path_dependency_for_another_target_is_a_member_all_the_same() {
+    assert_eq!(
+        variant_keys("implicit_members", Some("target_table")),
+        [
+            "module-cycle deep::left,deep::right",
+            "module-cycle inner::left,inner::right",
+            "module-cycle native::left,native::right",
+            "module-cycle shared::left,shared::right",
+        ]
     );
 }
