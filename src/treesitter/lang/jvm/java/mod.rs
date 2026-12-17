@@ -1153,4 +1153,76 @@ public class Path {
             ["shop.p.Run::limit", "shop.p.Run::route", "shop.p.Run::seen"]
         );
     }
+
+    #[test]
+    fn a_zone_held_in_a_name_reads_the_real_clock_and_a_clock_is_injected() {
+        let temp = TempWorkspace::new("java-clock-zone");
+        let root = temp.path();
+        write(
+            root,
+            "src/main/java/com/example/time/Zones.java",
+            r#"
+package com.example.time;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+
+public final class Zones {
+    public static final ZoneId ZONE = ZoneId.of("UTC");
+    public static final Clock FIXED = Clock.fixed(Instant.EPOCH, ZoneOffset.UTC);
+
+    public static ZoneOffset offset() { return ZoneOffset.UTC; }
+}
+"#,
+        );
+        let test = r#"
+package com.example.time;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+
+class ZonesTest {
+    static final ZoneId ZONE = ZoneId.of("Europe/Moscow");
+
+    void zones(ZoneId param) {
+        var local = ZoneId.of("UTC");
+        LocalDateTime.now(ZONE); // real
+        LocalDateTime.now(Zones.ZONE); // real
+        LocalDate.now(Zones.offset()); // real
+        LocalDate.now(local); // real
+        LocalDate.now(param); // real
+    }
+
+    void clocks(Clock clock) {
+        Clock fixed = Clock.fixed(Instant.EPOCH, ZONE);
+        Instant.now(clock);
+        LocalDate.now(clock);
+        LocalDate.now(fixed);
+        LocalDate.now(Zones.FIXED);
+    }
+
+    void unknown(Source source, Object any) {
+        var given = source.next();
+        LocalDate.now(given);
+        LocalDate.now(source.next());
+        LocalDate.now((Clock) any);
+        LocalDate.now((ZoneId) any); // real
+    }
+}
+"#;
+        write(root, "src/test/java/com/example/time/ZonesTest.java", test);
+        let program = build(root);
+        let real: Vec<u32> = (1..)
+            .zip(test.lines())
+            .filter(|(_, line)| line.ends_with("// real"))
+            .map(|(at, _)| at)
+            .collect();
+        let lines: Vec<u32> = program.clock_uses.iter().map(|used| used.line).collect();
+        assert_eq!(lines, real, "{:?}", program.clock_uses);
+    }
 }
