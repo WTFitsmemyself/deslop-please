@@ -754,6 +754,84 @@ impl Thread { pub fn state(&self) { self.scheduling.state_here() } }
 }
 
 #[test]
+fn an_impl_for_an_alias_of_a_slice_or_a_vec_is_not_written_for_the_element() {
+    for held in ["[Q]", "[Q; 2]", "Vec<Q>"] {
+        let program = rust(&[(
+            "src/lib.rs",
+            &format!(
+                r#"
+pub trait Sum {{ fn total(&self) -> u32; }}
+pub struct Q {{ tag: u32 }}
+impl Q {{ pub fn total(&self) -> u32 {{ self.tag }} }}
+pub type Qs = {held};
+impl Sum for Qs {{ fn total(&self) -> u32 {{ 0 }} }}
+pub fn one(q: &Q) -> u32 {{ q.total() }}
+pub fn first(qs: &Qs) -> u32 {{ qs[0].tag }}
+"#
+            ),
+        )]);
+        let qs = item(&program, "Qs");
+        let block = program
+            .items
+            .iter()
+            .find(|item| item.kind == ItemKind::Impl && item.trait_impl)
+            .expect("the trait impl block exists");
+        assert_eq!(block.parent, Some(qs), "`impl Sum for {held}` is for `Qs`");
+        let one = item(&program, "one");
+        assert!(
+            to(&program, &[item(&program, "Q::total")])
+                .iter()
+                .any(|reference| reference.holder == Some(one)),
+            "a call on a `Q` names `Q`'s own method, with `Qs = {held}`"
+        );
+        let first = item(&program, "first");
+        assert!(
+            to(&program, &[member(&program, "Q", "tag")])
+                .iter()
+                .any(|reference| reference.holder == Some(first)),
+            "an element of a `Qs = {held}` is a `Q`"
+        );
+    }
+}
+
+#[test]
+fn a_slice_or_an_array_is_written_the_same_in_every_language() {
+    use super::types::{Written, written};
+    use crate::ir::{Form, Type};
+    use crate::language::Language;
+    let of = |name: &str, form: Form| {
+        let mut ty = Type::new(name, 1).formed(form);
+        ty.args = vec![Type::new("Q", 1)];
+        ty
+    };
+    let element = Written {
+        path: vec!["Q".to_owned()],
+        args: Vec::new(),
+    };
+    let expected = Written {
+        path: vec!["[]".to_owned()],
+        args: vec![element],
+    };
+    for (language, ty) in [
+        (Language::Rust, of("[]", Form::Slice)),
+        (Language::Rust, of("[]", Form::Array)),
+        (Language::Go, of("[]", Form::Slice)),
+        (Language::Go, of("[4]", Form::Array)),
+        (Language::TypeScript, of("[]", Form::Array)),
+        (Language::Swift, of("[]", Form::Array)),
+        (Language::Java, of("[]", Form::Array)),
+        (Language::Kotlin, of("[]", Form::Array)),
+    ] {
+        assert_eq!(
+            written(language, &ty).as_ref(),
+            Some(&expected),
+            "`{}` in {language:?}",
+            ty.name
+        );
+    }
+}
+
+#[test]
 fn cross_crate_trait_impls_do_not_attach_to_foreign_types() {
     let program = program_with(
         &[
